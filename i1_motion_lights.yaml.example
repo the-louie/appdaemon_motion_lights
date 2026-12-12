@@ -11,3 +11,7 @@ example_motion:
   sunup: True # also when sun is up
   timeout: 1200 # time to turn off again
 
+  # H-78: publish "off" for these lights once the timeout has passed, on
+  # irisone.intent_<app name>, for the 3-hourly expected-state check
+  # (appdaemon_state_check). Needs state_id. Default false.
+  # publish_intent: false

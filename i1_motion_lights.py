@@ -3,11 +3,15 @@ import json
 import appdaemon.plugins.hass.hassapi as hass
 
 import light_deadline as deadline
+import state_intent
 
 DEFAULT_LAMP_TIMEOUT = 300
+INTENT_HEARTBEAT_S = 3600  # H-78: republish the intent hourly
 
 
 class GenericMotion(hass.Hass):
+  publish_intent = False  # H-78; set from config in initialize()
+
   def initialize(self):
     self.log("Loading GenericMotion()")
 
@@ -27,6 +31,17 @@ class GenericMotion(hass.Hass):
 
     self.timeout = self.args.get("timeout", DEFAULT_LAMP_TIMEOUT)
 
+    # H-78: publish "off" for our lights once the shared deadline has passed,
+    # for the 3-hourly expected-state check. Needs state_id: without the shared
+    # deadline this app cannot tell whether a lit lamp is still its own.
+    self.publish_intent = self.args.get("publish_intent", False)
+    if not isinstance(self.publish_intent, bool):
+      raise ValueError("publish_intent must be true or false, got {!r}".format(self.publish_intent))
+    if self.publish_intent and self.state_id is None:
+      raise ValueError("publish_intent needs state_id (the shared deadline)")
+    self._intent_want = None
+    self._intent_since = None
+
     # Verify the configured entities EXIST before listening to them.
     #
     # verkstad_motion has been bound to
@@ -43,6 +58,11 @@ class GenericMotion(hass.Hass):
     self._report_missing_entities()
 
     self.listen_state(self.motion, self.sensor)
+    if self.publish_intent:
+      self.run_every(self._publish_intent, "now+5", INTENT_HEARTBEAT_S)
+      # Another app instance sharing this state_id (and lamp) may extend or end
+      # the deadline; republish at once so no stale "off" outlives real motion.
+      self.listen_state(self._deadline_changed, "irisone.state_{}".format(self.state_id))
     
     #self.listen_state(self.stored_state_update, "irisone.state_{}".format(self.state_id))
 
@@ -110,6 +130,29 @@ class GenericMotion(hass.Hass):
       self.get_state("irisone.state_{}".format(self.state_id), attribute="off_time")
     )
 
+  def _publish_intent(self, kwargs=None):
+    """irisone.intent_<app>: our lights "off" once the deadline has passed,
+    nothing while motion keeps them on. `since` moves only when that flips."""
+    if not self.publish_intent:
+      return
+    expired = deadline.expired(self._get_deadline(), int(time.time()))
+    want = "off" if expired else "none"
+    now = self.get_now()
+    if want != self._intent_want:
+      self._intent_want, self._intent_since = want, now
+    expect = {light: "off" for light in self.light} if expired else {}
+    try:
+      state, attrs = state_intent.build_intent(self.name, now, expect, self._intent_since)
+      self.set_state(state_intent.intent_entity(self.name), state=state,
+                     attributes=attrs, replace=True, check_existence=False)
+    except (TypeError, AttributeError, NameError):
+      raise
+    except Exception as exc:
+      self.log(" >> GenericMotion: could not publish the intent: {}".format(exc), level="WARNING")
+
+  def _deadline_changed(self, entity, attribute, old, new, kwargs):
+    self._publish_intent()
+
   def _arm(self, seconds):
     """Arm our OWN off-check. Cancelling our own previous handle is legal;
     cancelling the other app's never was -- cancel_timer is app-scoped."""
@@ -140,6 +183,7 @@ class GenericMotion(hass.Hass):
       self.log("\tTurning ON '{}'".format(light))
       self.turn_on(light)
     self._arm(off_time - now)
+    self._publish_intent()
 
   def motion_ended(self):
     """Restart the timeout from the last moment motion was seen.
@@ -196,3 +240,4 @@ class GenericMotion(hass.Hass):
       self.log("\tTurning OFF {}".format(light))
       self.turn_off(light)
     self._set_deadline(deadline.OFF)
+    self._publish_intent()
