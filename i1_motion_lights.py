@@ -1,5 +1,6 @@
 import time
 import json
+from datetime import datetime
 import appdaemon.plugins.hass.hassapi as hass
 
 import light_deadline as deadline
@@ -65,6 +66,7 @@ class GenericMotion(hass.Hass):
       self.listen_state(self._deadline_changed, "irisone.state_{}".format(self.state_id))
     
     #self.listen_state(self.stored_state_update, "irisone.state_{}".format(self.state_id))
+    self._resume_deadline()
 
     self.log(" >> GenericMotion {}:{}->{} ==> {}".format(self.sensor,
                                                          self.state_from,
@@ -152,6 +154,47 @@ class GenericMotion(hass.Hass):
 
   def _deadline_changed(self, entity, attribute, old, new, kwargs):
     self._publish_intent()
+
+  def _resume_deadline(self):
+    """H-85: pick up the shared deadline after an AppDaemon restart or reload.
+
+    The deadline lives on irisone.state_<state_id> in Home Assistant and
+    survives a restart, but the timer that acts on it does not. Without this a
+    lamp lit by motion stayed on until the next motion cycle ended.
+    - deadline ahead: arm our own check for when it falls due;
+    - deadline passed while we were down: run the normal check soon, but only
+      if one of our lights is on and none changed after the deadline (a light
+      switched on after it was meant to go off is a person's, not ours).
+    """
+    if self.state_id is None:
+      return
+    now = int(time.time())
+    off_time = self._get_deadline()
+    if off_time == deadline.OFF:
+      return
+    if not deadline.expired(off_time, now):
+      self.log("\tResume: deadline in {}s, re-armed".format(deadline.remaining(off_time, now)))
+      self._arm(deadline.remaining(off_time, now))
+      return
+    lit = [l for l in self.light if self.get_state(l) == "on"]
+    if not lit:
+      return
+    touched = [l for l in lit if self._changed_at(l) > off_time]
+    if touched:
+      self.log("\tResume: deadline passed, but {} changed after it; left alone".format(
+        ", ".join(touched)))
+      return
+    self.log("\tResume: deadline passed {}s ago while AppDaemon was down; checking now".format(
+      now - off_time))
+    self._arm(5)
+
+  def _changed_at(self, entity_id):
+    """Epoch second of the entity's last state change; 0 if unknown."""
+    value = self.get_state(entity_id, attribute="last_changed")
+    try:
+      return int(datetime.fromisoformat(str(value)).timestamp())
+    except (TypeError, ValueError):
+      return 0
 
   def _arm(self, seconds):
     """Arm our OWN off-check. Cancelling our own previous handle is legal;
