@@ -16,6 +16,10 @@ INTENT_HEARTBEAT_S = 3600  # H-78: republish the intent hourly
 # file. One file for every instance of this app, keyed by state_id; all
 # instances share this module, so one lock serialises their read-modify-write.
 DEFAULT_DEADLINE_FILE = "/conf/motion_deadlines.json"
+# H-85 step 3: one deadline per light as well, under this key of the same file,
+# so two apps (or two state_ids) that drive the same lamp keep each other's
+# time: a lamp goes off only when every deadline on it has passed.
+LIGHTS_KEY = "_lights"
 _DEADLINE_FILE_LOCK = threading.Lock()
 
 
@@ -126,9 +130,10 @@ class GenericMotion(hass.Hass):
       )
     return missing
 
-  def _set_deadline(self, off_time):
+  def _set_deadline(self, off_time, cleared=None):
     """Publish the shared deadline. No timer handle is ever shared: see
-    light_deadline.py for why sharing one cannot work."""
+    light_deadline.py for why sharing one cannot work. `cleared` names the
+    lights whose own record goes with an OFF (default: all of ours)."""
     if self.state_id is None:
       return
     state = "on" if off_time else "off"
@@ -138,7 +143,7 @@ class GenericMotion(hass.Hass):
       attributes=deadline.as_attributes(off_time),
       replace=True,
     )
-    self._store_deadline(off_time)
+    self._store_deadline(off_time, self.light if cleared is None else cleared)
 
   def _get_deadline(self):
     """The shared deadline from HA; from our file when HA has no such entity
@@ -168,19 +173,46 @@ class GenericMotion(hass.Hass):
     with _DEADLINE_FILE_LOCK:
       return deadline.parse(self._read_deadline_file().get(str(self.state_id)))
 
-  def _store_deadline(self, off_time):
+  def _light_deadlines(self):
+    """{light: its own deadline} for our lights; OFF where none is kept."""
+    if not self.deadline_file:
+      return {light: deadline.OFF for light in self.light}
+    with _DEADLINE_FILE_LOCK:
+      kept = self._read_deadline_file().get(LIGHTS_KEY)
+    kept = kept if isinstance(kept, dict) else {}
+    return {light: deadline.parse(kept.get(light)) for light in self.light}
+
+  def _effective_deadlines(self, shared):
+    """Per light: the later of the shared deadline and the light's own."""
+    return {light: max(int(shared or deadline.OFF), own)
+            for light, own in self._light_deadlines().items()}
+
+  def _store_deadline(self, off_time, lights=()):
     """Atomic write, so a crash mid-write cannot corrupt the file. A failed
-    write costs only the restart case, so it warns and carries on."""
+    write costs only the restart case, so it warns and carries on.
+    A deadline is written onto each light only ever later (another app's
+    longer time on the same lamp stands); OFF removes the named lights."""
     if not self.deadline_file:
       return
     with _DEADLINE_FILE_LOCK:
       data = self._read_deadline_file()
+      before = json.dumps(data, sort_keys=True)
       key = str(self.state_id)
+      kept = data.get(LIGHTS_KEY)
+      kept = dict(kept) if isinstance(kept, dict) else {}
       if off_time:
         data[key] = int(off_time)
-      elif key in data:
-        del data[key]
+        for light in lights:
+          kept[light] = max(deadline.parse(kept.get(light)), int(off_time))
       else:
+        data.pop(key, None)
+        for light in lights:
+          kept.pop(light, None)
+      if kept:
+        data[LIGHTS_KEY] = kept
+      else:
+        data.pop(LIGHTS_KEY, None)
+      if json.dumps(data, sort_keys=True) == before:
         return
       tmp = "{}.tmp".format(self.deadline_file)
       try:
@@ -196,12 +228,13 @@ class GenericMotion(hass.Hass):
     nothing while motion keeps them on. `since` moves only when that flips."""
     if not self.publish_intent:
       return
-    expired = deadline.expired(self._get_deadline(), int(time.time()))
-    want = "off" if expired else "none"
+    now_s = int(time.time())
+    eff = self._effective_deadlines(self._get_deadline())
+    expect = {light: "off" for light, t in eff.items() if deadline.expired(t, now_s)}
+    want = "off:" + ",".join(sorted(expect)) if expect else "none"
     now = self.get_now()
     if want != self._intent_want:
       self._intent_want, self._intent_since = want, now
-    expect = {light: "off" for light in self.light} if expired else {}
     try:
       state, attrs = state_intent.build_intent(self.name, now, expect, self._intent_since)
       self.set_state(state_intent.intent_entity(self.name), state=state,
@@ -232,14 +265,15 @@ class GenericMotion(hass.Hass):
     if self.state_id is None:
       return
     now = int(time.time())
-    off_time = self._get_deadline()
+    shared = self._get_deadline()
+    off_time = max([shared] + list(self._effective_deadlines(shared).values()))
     if off_time == deadline.OFF:
       return
-    if not self.entity_exists("irisone.state_{}".format(self.state_id)):
+    if shared != deadline.OFF and not self.entity_exists("irisone.state_{}".format(self.state_id)):
       # HA restarted and lost the entity: put the deadline back, so the other
       # apps on this state_id (and the H-78 intent) see it again.
-      self.log("\tResume: deadline {} restored from {}".format(off_time, self.deadline_file))
-      self._set_deadline(off_time)
+      self.log("\tResume: deadline {} restored from {}".format(shared, self.deadline_file))
+      self._set_deadline(shared)
     if not deadline.expired(off_time, now):
       self.log("\tResume: deadline in {}s, re-armed".format(deadline.remaining(off_time, now)))
       self._arm(deadline.remaining(off_time, now))
@@ -330,8 +364,10 @@ class GenericMotion(hass.Hass):
       self._arm(deadline.remaining(off_time, now))
       return
 
-    if not deadline.expired(off_time, now):
-      left = deadline.remaining(off_time, now)
+    eff = self._effective_deadlines(off_time)
+    due = [light for light in self.light if deadline.expired(eff[light], now)]
+    if not due:
+      left = min(deadline.remaining(t, now) for t in eff.values())
       self.log("\tDeadline extended elsewhere; re-arming for {}s".format(left))
       self._arm(left)
       return
@@ -347,8 +383,14 @@ class GenericMotion(hass.Hass):
       self._arm(deadline.remaining(off_time, now))
       return
 
-    for light in self.light:
+    for light in due:
       self.log("\tTurning OFF {}".format(light))
       self.turn_off(light)
-    self._set_deadline(deadline.OFF)
+    pending = [light for light in self.light if light not in due]
+    self._set_deadline(deadline.OFF, cleared=due)
+    if pending:
+      left = min(deadline.remaining(eff[light], now) for light in pending)
+      self.log("\tKept on by another deadline: {}; re-arming for {}s".format(
+        ", ".join(pending), left))
+      self._arm(left)
     self._publish_intent()

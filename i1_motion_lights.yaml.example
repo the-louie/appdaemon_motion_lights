@@ -18,5 +18,7 @@ example_motion:
 
   # H-85: the shared deadline is also kept in this file, so a light lit by
   # motion still goes off after a Home Assistant restart. One file for all
-  # instances, keyed by state_id. Default /conf/motion_deadlines.json.
+  # instances, keyed by state_id, plus one deadline per light under "_lights":
+  # a lamp goes off only when every deadline on it has passed, so two apps on
+  # the same lamp keep each other's time. Default /conf/motion_deadlines.json.
   # deadline_file: /conf/motion_deadlines.json
