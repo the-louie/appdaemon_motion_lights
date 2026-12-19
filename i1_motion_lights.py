@@ -1,3 +1,5 @@
+import os
+import threading
 import time
 import json
 from datetime import datetime
@@ -9,9 +11,17 @@ import state_intent
 DEFAULT_LAMP_TIMEOUT = 300
 INTENT_HEARTBEAT_S = 3600  # H-78: republish the intent hourly
 
+# H-85 step 2: Home Assistant forgets irisone.state_* at its own restart (the
+# entity exists only because an app set it), so the deadline is also kept in a
+# file. One file for every instance of this app, keyed by state_id; all
+# instances share this module, so one lock serialises their read-modify-write.
+DEFAULT_DEADLINE_FILE = "/conf/motion_deadlines.json"
+_DEADLINE_FILE_LOCK = threading.Lock()
+
 
 class GenericMotion(hass.Hass):
   publish_intent = False  # H-78; set from config in initialize()
+  deadline_file = None  # H-85; set from config in initialize(), None = no file
 
   def initialize(self):
     self.log("Loading GenericMotion()")
@@ -31,6 +41,10 @@ class GenericMotion(hass.Hass):
       self.light = [self.light]
 
     self.timeout = self.args.get("timeout", DEFAULT_LAMP_TIMEOUT)
+
+    self.deadline_file = self.args.get("deadline_file", DEFAULT_DEADLINE_FILE)
+    if not isinstance(self.deadline_file, str) or not self.deadline_file.strip():
+      raise ValueError("deadline_file must be a non-empty path, got {!r}".format(self.deadline_file))
 
     # H-78: publish "off" for our lights once the shared deadline has passed,
     # for the 3-hourly expected-state check. Needs state_id: without the shared
@@ -124,13 +138,58 @@ class GenericMotion(hass.Hass):
       attributes=deadline.as_attributes(off_time),
       replace=True,
     )
+    self._store_deadline(off_time)
 
   def _get_deadline(self):
+    """The shared deadline from HA; from our file when HA has no such entity
+    (it lost it at an HA restart and nobody has set it since)."""
     if self.state_id is None:
       return deadline.OFF
-    return deadline.parse(
-      self.get_state("irisone.state_{}".format(self.state_id), attribute="off_time")
-    )
+    entity = "irisone.state_{}".format(self.state_id)
+    if not self.entity_exists(entity):  # entity_exists does not log a warning
+      return self._stored_deadline()
+    return deadline.parse(self.get_state(entity, attribute="off_time"))
+
+  def _read_deadline_file(self):
+    try:
+      with open(self.deadline_file, encoding="utf-8") as fh:
+        data = json.load(fh)
+      return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+      return {}
+    except (OSError, ValueError) as exc:
+      self.log(" >> GenericMotion: could not read {}: {}".format(self.deadline_file, exc),
+               level="WARNING")
+      return {}
+
+  def _stored_deadline(self):
+    if not self.deadline_file:
+      return deadline.OFF
+    with _DEADLINE_FILE_LOCK:
+      return deadline.parse(self._read_deadline_file().get(str(self.state_id)))
+
+  def _store_deadline(self, off_time):
+    """Atomic write, so a crash mid-write cannot corrupt the file. A failed
+    write costs only the restart case, so it warns and carries on."""
+    if not self.deadline_file:
+      return
+    with _DEADLINE_FILE_LOCK:
+      data = self._read_deadline_file()
+      key = str(self.state_id)
+      if off_time:
+        data[key] = int(off_time)
+      elif key in data:
+        del data[key]
+      else:
+        return
+      tmp = "{}.tmp".format(self.deadline_file)
+      try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+          json.dump(data, fh, sort_keys=True)
+        os.replace(tmp, self.deadline_file)
+      except OSError as exc:
+        self.log(" >> GenericMotion: could not write {}: {}".format(self.deadline_file, exc),
+                 level="WARNING")
 
   def _publish_intent(self, kwargs=None):
     """irisone.intent_<app>: our lights "off" once the deadline has passed,
@@ -159,7 +218,11 @@ class GenericMotion(hass.Hass):
     """H-85: pick up the shared deadline after an AppDaemon restart or reload.
 
     The deadline lives on irisone.state_<state_id> in Home Assistant and
-    survives a restart, but the timer that acts on it does not. Without this a
+    survives an AppDaemon restart, but the timer that acts on it does not. An
+    HA restart drops the entity; then the deadline comes from our file (step 2).
+    After an HA restart every light's last_changed is the restart time, so a
+    deadline that passed during the restart counts as "changed after" and is
+    left alone; a deadline still ahead is re-armed as usual. Without this a
     lamp lit by motion stayed on until the next motion cycle ended.
     - deadline ahead: arm our own check for when it falls due;
     - deadline passed while we were down: run the normal check soon, but only
@@ -172,6 +235,11 @@ class GenericMotion(hass.Hass):
     off_time = self._get_deadline()
     if off_time == deadline.OFF:
       return
+    if not self.entity_exists("irisone.state_{}".format(self.state_id)):
+      # HA restarted and lost the entity: put the deadline back, so the other
+      # apps on this state_id (and the H-78 intent) see it again.
+      self.log("\tResume: deadline {} restored from {}".format(off_time, self.deadline_file))
+      self._set_deadline(off_time)
     if not deadline.expired(off_time, now):
       self.log("\tResume: deadline in {}s, re-armed".format(deadline.remaining(off_time, now)))
       self._arm(deadline.remaining(off_time, now))

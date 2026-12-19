@@ -15,3 +15,8 @@ example_motion:
   # irisone.intent_<app name>, for the 3-hourly expected-state check
   # (appdaemon_state_check). Needs state_id. Default false.
   # publish_intent: false
+
+  # H-85: the shared deadline is also kept in this file, so a light lit by
+  # motion still goes off after a Home Assistant restart. One file for all
+  # instances, keyed by state_id. Default /conf/motion_deadlines.json.
+  # deadline_file: /conf/motion_deadlines.json
